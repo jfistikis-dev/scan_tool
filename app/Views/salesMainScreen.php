@@ -14,7 +14,7 @@
 			<div class="card mt-3 h-100 mh-100" > 
 				<div class="card-body" >
                     <div class="d-flex justify-content-between d-inline-block">
-                        <h1 class="card-title mb-0">TAMEIO<sup class="text-danger ">&nbsp;<small><b>1v2</b></small></sup></h1>
+                        <h1 class="card-title mb-0">TAMEIO<sup class="text-danger ">&nbsp;<small><b>1v3</b></small></sup></h1>
                         <button type="button" class="btn h-auto btn-empty-basket"><i class="bi bi-arrow-clockwise"></i></button>
                     </div>
 
@@ -137,9 +137,21 @@
     <script>
 
         let basketProductList = [];
-		let _transmissionOfBarcodeStarted = false;
+        let _saleInProgress = false; // true while the basket is being saved
+        let _saleUid = null;         // id of the sale for this basket content; the server saves an id only one time
 
-        
+        function __newSaleUid () {
+            // crypto.getRandomValues works also on plain http (crypto.randomUUID does not)
+            const bytes = new Uint8Array(8);
+            crypto.getRandomValues(bytes);
+            return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        }
+
+        // The basket content changed: the next save is a new sale with a new id.
+        function __basketChanged () {
+            _saleUid = null;
+        }
+
         function __updateProductPriceInHtml($node) {
 
             let barcode = String($node.closest('.basket-item').data('barcode'));
@@ -155,6 +167,10 @@
             let quantity = SFNumberFunctions._parseNumber(  productHtml.find(".quantity-input").val()  );
 
             let price = SFNumberFunctions._parseNumber( productHtml.find(".price-input").val() );
+
+            if ( Number(product.basketQuantity) !== quantity || parseFloat(product.basketPrice) !== price ) {
+                __basketChanged();
+            }
 
             // REPLACE the quantity; do not increment it
             product.basketQuantity = quantity;
@@ -192,7 +208,9 @@
             // remove from html
             __getProductFromHtml( product.data.barcode ).remove();
             if ( product.data.id == $(".product-log-list").attr("data-product-id") ) {  __clearProductLogs(); }
-                
+
+            __basketChanged();
+
             // update basket display
             __renderBasketDisplay ();
             
@@ -211,6 +229,8 @@
             // update price in html
             let $productHtml = __getProductFromHtml( product.data.barcode );
             $productHtml.find(".price-input").val( SFNumberFunctions._displayNumber( product.basketPrice , 2 )) ;
+
+            __basketChanged();
 
             // update basket display
             __renderBasketDisplay ();
@@ -232,6 +252,8 @@
 
             basketProductList[productIndex].basketQuantity =
                 currentQuantity + increment;
+
+            __basketChanged();
 
             let productHtml = __getProductFromHtml(
                 String(product.data.barcode)
@@ -294,41 +316,47 @@
 
     <!-- DOM event functions -->
     <script>
-        // when scanned a new item  
-       $(document).ready(function () {
-            
-       let barcode = '';
+        // when scanned a new item
+        // The scanner types '@' + barcode + Enter (or Tab), very fast. A scan starts with '@'.
+        // The listener runs in the capture phase, before the focused input or button gets the keys,
+        // and it stops all keys of a scan. So:
+        //  - the barcode digits do not go into a focused quantity or price field,
+        //  - the last Enter does not press a focused button (for example the save button),
+        //  - the last Tab does not move the focus.
+        $(document).ready(function () {
+
+            let barcode = '';
             let timer;
 
-            $(document).on('keydown', function(e) {
-                // Reset timer if the user types/scans again soon
+            document.addEventListener('keydown', function (e) {
+
+                // not a scan: normal typing goes to the page as before
+                if ( barcode === '' && e.key !== '@' ) { return; }
+
+                e.preventDefault();
+                e.stopPropagation();
                 clearTimeout(timer);
-			
-				if ( barcode.startsWith('@') || barcode == '@' ) {
-					_transmissionOfBarcodeStarted = true;
-				}
-				
-                // Check if key is Enter or Tab — scanner done
-                if ((e.key === 'Enter' || e.key === 'Tab' ) && barcode.length > 3) {
-                                        
-					console.log('Scanned barcode:', barcode);
-					$barcodeStr = barcode.substring (1); // cut the '@'
-					_transmissionOfBarcodeStarted = false;
-					
-					ajaxGetItemData ( $barcodeStr );
-           
+
+                // Enter or Tab — scanner done
+                if ( e.key === 'Enter' || e.key === 'Tab' ) {
+                    const scanned = barcode.substring(1); // cut the '@'
                     barcode = '';
+
+                    if ( scanned.length > 2 ) {
+                        console.log('Scanned barcode:', scanned);
+                        ajaxGetItemData( scanned );
+                    }
                     return;
                 }
 
-                // Ignore special keys
-                if (e.key.length === 1) {
+                // Ignore special keys (Shift, ...)
+                if ( e.key.length === 1 ) {
                     barcode += e.key;
                 }
 
-                // Reset barcode , if no key pressed for 150ms 
+                // No key for 100 ms: it was not a scan, forget it
                 timer = setTimeout(() => barcode = '', 100);
-            });
+            }, true);
 
         });
 
@@ -386,6 +414,13 @@
         // save basket
         $("body").on( "click", ".btn-save-basket", async function () {
 
+            // One save at a time: a second click while the sale is saved does nothing.
+            if ( _saleInProgress ) { return; }
+
+            if ( basketProductList.length === 0 ) {
+                return show_toast("Το καλάθι είναι άδειο.", "warning");
+            }
+
             // Send only what the server needs. Posting the full product objects
             // (html, product logs, ...) explodes into thousands of form fields
             // and hits PHP's max_input_vars limit after a few items.
@@ -395,24 +430,43 @@
                 price:    product.basketPrice
             }));
 
-            await $.ajax({
-                method: "POST",
-                url: "sales",
-                contentType: "application/json",
-                data: JSON.stringify({ products: products }),
-                dataType: "json",
-                success: function (serverData) {
-                    // keep the basket on error, so the sale can be retried
-                    if ( serverData.error ) { return show_toast(serverData.message, "error"); }
+            if ( products.some( product => !(parseFloat(product.quantity) > 0) ) ) {
+                return show_toast("Κάθε είδος πρέπει να έχει ποσότητα μεγαλύτερη από 0.", "error");
+            }
 
-                    __clearBasket ();
-                    __clearProductLogs ();
-                    show_toast(serverData.success, "success");
+            // Same basket = same id. If this request is sent again, the server does not save it again.
+            if ( _saleUid === null ) { _saleUid = __newSaleUid(); }
 
-                    $(':focus').blur();
-                }
+            const $button = $(this);
+            _saleInProgress = true;
+            $button.prop("disabled", true).blur();
 
-            })
+            try {
+                const serverData = await $.ajax({
+                    method: "POST",
+                    url: "sales",
+                    contentType: "application/json",
+                    data: JSON.stringify({ sale_uid: _saleUid, products: products }),
+                    dataType: "json",
+                });
+
+                // keep the basket on error, so the sale can be retried
+                if ( serverData.error ) { return show_toast(serverData.message, "error"); }
+
+                __clearBasket ();
+                __clearProductLogs ();
+                _saleUid = null;
+                show_toast(serverData.success, serverData.duplicate ? "warning" : "success");
+
+            } catch (xhr) {
+                // No valid answer: maybe the sale is saved, maybe not. The basket and its id stay,
+                // so a new press of the button can not save the same sale two times.
+                show_toast("Δεν ήρθε απάντηση από τον server. Πατήστε ξανά το κουμπί αποθήκευσης. Η πώληση δεν θα καταχωρηθεί δύο φορές.", "error");
+
+            } finally {
+                _saleInProgress = false;
+                $button.prop("disabled", false);
+            }
         });
 
         $("body").on("click", ".basket>.basket-item", function (event ) {
@@ -441,9 +495,15 @@
                 data: { barcode: $barcodeStr },
                 dataType: "json",
                 success: function (serverData) {
-                    
+
+                    // The basket is being saved. An item added now is not in the sale,
+                    // but it is removed from the basket when the save ends.
+                    if ( _saleInProgress ) {
+                        return show_toast("Η πώληση αποθηκεύεται. Σαρώστε ξανά το είδος σε λίγο.", "warning");
+                    }
+
                     __clearProductLogs ();
-                    
+
                     if ( serverData.data != null ) {
                         let product = __getProductFromList ( $barcodeStr );
                         
